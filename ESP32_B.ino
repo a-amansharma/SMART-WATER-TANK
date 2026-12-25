@@ -192,7 +192,7 @@ static const uint32_t WARN_BEEP_MS           = 120;    // one short beep when th
 static const uint32_t WARN_BEEP_GAP_MS       = 2000;   // minimum gap so a threshold can't re-beep repeatedly
 
 #define B_SETTINGS_MAGIC 0x42535432UL   // "BST2"
-#define B_SETTINGS_VERSION 10u         // bumped: auto motor on/off thresholds + buzzer ring time controls
+#define B_SETTINGS_VERSION 11u         // bumped: auto-off only (manual start, optional auto stop)
 
 // History storage limits. Samples are CSV lines in LittleFS; old lines are
 // compacted automatically so the log stays bounded.
@@ -387,13 +387,11 @@ struct __attribute__((packed)) AppSettings {
   char     reservedAdminPass[8];  // legacy NVS slot, passcode disabled
   uint16_t reservedAdminSession;
   uint16_t reserved5;
-  // Automatic motor control (RF ON/OFF).
-  uint8_t  autoOnEnabled;
+  // Automatic motor OFF (RF STOP).
   uint8_t  autoOffEnabled;
-  uint8_t  reserved6[2];
-  float    autoOnPercent;      // auto-press ON when level <= this
-  float    autoOffPercent;     // auto-press OFF when level >= this (only if ESP32 auto-started)
-  uint32_t autoOnRetryMs;      // retry ON every this many ms until litres rise
+  uint8_t  reserved6[3];
+  float    autoOffPercent;     // auto-press OFF when level >= this
+  uint32_t reserved7;
 };
 
 static_assert(sizeof(WaterPacket) == 39, "WaterPacket size must match ESP32_A");
@@ -868,15 +866,12 @@ function buildAdmin(){
  if(!adm) return;
  adminBody.innerHTML='';
 
- // --- Auto motor control ---
+ // --- Auto OFF (optional) ---
  const am=mkEl('section','adm-sec');
- am.appendChild(mkEl('h3',null,'Auto motor control'));
- am.appendChild(mkEl('p','adm-note','When water drops to Auto ON level, ESP32 presses START. If the pump has no power it retries every few minutes until the water litres start rising. It presses STOP (3 times) only at Auto OFF level when ESP32 itself started this cycle — never for a manual start.'));
- am.appendChild(toggleRow('Auto ON enabled','autoOnEnabled'));
- am.appendChild(stepperRow('Auto ON at (%)',{f:'autoOnPercent',min:5,max:95,step:1}));
- am.appendChild(stepperRow('ON retry (min)',{f:'autoOnRetryMs',min:30000,max:900000,step:1,scale:60000}));
+ am.appendChild(mkEl('h3',null,'Auto motor OFF'));
+ am.appendChild(mkEl('p','adm-note','Motor is started manually. When this is ON, ESP32 presses STOP automatically when the tank reaches the level below (presses STOP 3 times to be sure). Off by default.'));
  am.appendChild(toggleRow('Auto OFF enabled','autoOffEnabled'));
- am.appendChild(stepperRow('Auto OFF at (%)',{f:'autoOffPercent',min:10,max:100,step:1}));
+ am.appendChild(stepperRow('Auto OFF at (%)',{f:'autoOffPercent',min:50,max:100,step:1}));
  adminBody.appendChild(am);
 
  // --- Buzzer ---
@@ -1163,11 +1158,8 @@ bool     motorStopPressed = false;
 uint32_t motorStartMs = 0;
 uint32_t motorStopMs = 0;
 
-// --- Automatic motor control ---
-bool     autoMotorCycleArmed = false;   // ESP32 started this cycle -> may auto-off
-bool     autoMotorFillingWait = false;  // ON was pressed; waiting for litres to rise
-uint32_t autoMotorLastOnMs = 0;
-uint16_t autoMotorOnRefLitres = 0;
+// --- Automatic motor OFF (optional, Admin-controlled) ---
+bool     autoOffFired = false;     // have we already sent the OFF pulses for this high-level event
 uint8_t  autoOffPulsesLeft = 0;
 uint32_t autoOffNextPulseMs = 0;
 bool     autoOffPulseHigh = false;
@@ -1280,13 +1272,12 @@ void defaultSettings(AppSettings &c) {
   c.historyRetentionDays = 4;
   c.historyEnabled = 1;
 
-  c.autoOnEnabled = 1;
-  c.autoOffEnabled = 1;
+  c.autoOffEnabled = 0;         // OFF by default (user turns on from Admin)
   c.reserved6[0] = 0;
   c.reserved6[1] = 0;
-  c.autoOnPercent = 25.0f;
-  c.autoOffPercent = 80.0f;
-  c.autoOnRetryMs = 300000UL;   // 5 minutes
+  c.reserved6[2] = 0;
+  c.autoOffPercent = 90.0f;
+  c.reserved7 = 0;
 }
 
 void clampSettings(AppSettings &c) {
@@ -1360,11 +1351,8 @@ void clampSettings(AppSettings &c) {
   c.historyRetentionDays = constrain(c.historyRetentionDays, 1, 30);
   c.historyEnabled = c.historyEnabled ? 1 : 0;
 
-  c.autoOnEnabled = c.autoOnEnabled ? 1 : 0;
   c.autoOffEnabled = c.autoOffEnabled ? 1 : 0;
-  c.autoOnPercent = constrain(c.autoOnPercent, 5.0f, 95.0f);
-  c.autoOffPercent = constrain(c.autoOffPercent, c.autoOnPercent + 1.0f, 100.0f);
-  c.autoOnRetryMs = constrain(c.autoOnRetryMs, 30000UL, 900000UL);   // 30 s .. 15 min
+  c.autoOffPercent = constrain(c.autoOffPercent, 50.0f, 100.0f);
 
   if (c.aRevision == 0) c.aRevision = 1;
   if (c.revision == 0) c.revision = 1;
@@ -2476,58 +2464,21 @@ void serviceAutoMotor() {
   if (!haveValidWater || !computeOnline()) return;
 
   float pct = lastValidPercent;
-  uint16_t litres = lastValidLitres;
 
-  // --- AUTO-ON: low level -> press START, retry every N minutes until litres rise ---
-  if (settings.autoOnEnabled) {
-    if (!autoMotorCycleArmed && !autoMotorFillingWait && pct <= settings.autoOnPercent) {
-      autoMotorCycleArmed = true;    // only ESP32-triggered cycles may auto-off
-      autoMotorFillingWait = true;
-      autoMotorOnRefLitres = litres;
-      autoMotorLastOnMs = 0;         // force immediate press below
-      DBG("[B] Auto motor: level %.1f%% <= %.1f%% -> start cycle\n", pct, settings.autoOnPercent);
-    }
-
-    if (autoMotorFillingWait) {
-      // Water is actually flowing when litres increase since the last ON press.
-      if (litres > autoMotorOnRefLitres) {
-        autoMotorFillingWait = false;
-        DBG("[B] Auto motor: litres rising (%u > %u) -> pump confirmed running\n",
-            (unsigned)litres, (unsigned)autoMotorOnRefLitres);
-      } else {
-        bool due = (autoMotorLastOnMs == 0) ||
-                   ((uint32_t)(now - autoMotorLastOnMs) >= settings.autoOnRetryMs);
-        if (due) {
-          autoMotorLastOnMs = now;
-          autoMotorOnRefLitres = litres;   // compare against this press
-          releaseMotorOutput(false);
-          pressMotor(true);                // 4 s hold (existing safety release applies)
-          DBG("[B] Auto motor: pressed START (retry %lu min), pct=%.1f%% litres=%u\n",
-              (unsigned long)(settings.autoOnRetryMs / 60000UL), pct, (unsigned)litres);
-        }
-      }
-    }
-  } else {
-    autoMotorFillingWait = false;   // disabled: stop retrying (keep armed state as-is)
+  // Re-arm once the level drops a little below the OFF threshold.
+  if (autoOffFired && pct < (settings.autoOffPercent - 2.0f)) {
+    autoOffFired = false;
   }
 
-  // --- AUTO-OFF: only when ESP32 started this cycle ---
-  if (settings.autoOffEnabled && autoMotorCycleArmed && !autoMotorFillingWait) {
-    if (pct >= settings.autoOffPercent) {
-      autoMotorCycleArmed = false;
-      autoOffPulsesLeft = AUTO_OFF_PULSE_COUNT;
-      autoOffNextPulseMs = now;    // first pulse immediately
-      autoOffPulseHigh = false;
-      DBG("[B] Auto motor: level %.1f%% >= %.1f%% -> STOP x%u\n",
-          pct, settings.autoOffPercent, (unsigned)AUTO_OFF_PULSE_COUNT);
-    }
-  }
-
-  // If auto-off disabled, disarm once we've reached the off threshold so the
-  // cycle doesn't linger forever.
-  if (!settings.autoOffEnabled && autoMotorCycleArmed && !autoMotorFillingWait &&
-      pct >= settings.autoOffPercent) {
-    autoMotorCycleArmed = false;
+  // AUTO-OFF (optional): motor is started manually; when level reaches the
+  // configured threshold, press STOP 3 times (0.3 s apart) to be sure it stops.
+  if (settings.autoOffEnabled && !autoOffFired && pct >= settings.autoOffPercent) {
+    autoOffFired = true;
+    autoOffPulsesLeft = AUTO_OFF_PULSE_COUNT;
+    autoOffNextPulseMs = now;    // first pulse immediately
+    autoOffPulseHigh = false;
+    DBG("[B] Auto-OFF: level %.1f%% >= %.1f%% -> STOP x%u\n",
+        pct, settings.autoOffPercent, (unsigned)AUTO_OFF_PULSE_COUNT);
   }
 }
 
@@ -3330,9 +3281,7 @@ void handleMotor() {
 
   bool startChannel = (button == "start");
   if (pressed) {
-    // Manual dashboard press: this is NOT an ESP32 auto-start cycle.
-    autoMotorCycleArmed = false;
-    autoMotorFillingWait = false;
+    // Manual press takes over: cancel any in-progress auto-off pulse sequence.
     autoOffPulsesLeft = 0;
     autoOffPulseHigh = false;
     pressMotor(startChannel);
@@ -3407,11 +3356,8 @@ String buildAdminJson() {
   j += ",\"historyRetentionDays\":"; j += String((unsigned)settings.historyRetentionDays);
   j += ",\"historyEnabled\":"; j += settings.historyEnabled ? "true" : "false";
 
-  j += ",\"autoOnEnabled\":"; j += settings.autoOnEnabled ? "true" : "false";
   j += ",\"autoOffEnabled\":"; j += settings.autoOffEnabled ? "true" : "false";
-  j += ",\"autoOnPercent\":"; j += String(settings.autoOnPercent, 1);
   j += ",\"autoOffPercent\":"; j += String(settings.autoOffPercent, 1);
-  j += ",\"autoOnRetryMs\":"; j += String((unsigned long)settings.autoOnRetryMs);
   j += "}";
 
   j += ",\"info\":{";
@@ -3527,11 +3473,8 @@ void handleAdminSettings() {
   if (jsonIntField(body, "historyRetentionDays", n)) settings.historyRetentionDays = (uint8_t)constrain(n, 1L, 30L);
   if (jsonBoolField(body, "historyEnabled", b)) settings.historyEnabled = b ? 1 : 0;
 
-  if (jsonBoolField(body, "autoOnEnabled", b)) settings.autoOnEnabled = b ? 1 : 0;
   if (jsonBoolField(body, "autoOffEnabled", b)) settings.autoOffEnabled = b ? 1 : 0;
-  if (jsonFloatField(body, "autoOnPercent", f)) settings.autoOnPercent = f;
   if (jsonFloatField(body, "autoOffPercent", f)) settings.autoOffPercent = f;
-  if (jsonIntField(body, "autoOnRetryMs", n)) settings.autoOnRetryMs = (uint32_t)constrain(n, 30000L, 900000L);
 
   clampSettings(settings);
   commitSettings(old);

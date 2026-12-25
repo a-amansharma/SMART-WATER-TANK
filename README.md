@@ -856,24 +856,22 @@ sampling interval, not wall-clock time.
 
 ## 14. Changes made in this cleanup
 
-### Latest: mirror button toggle, litre-based fill LED, auto motor control (ESP32_B only)
+### Latest: mirror button toggle, litre-based fill LED, optional auto-OFF (ESP32_B only)
 
-- **Mirror light button (GPIO 4):** single press now toggles the Mirror Light
-  ON/OFF. While the buzzer is beeping the button **only stops the buzzer** (it
-  does not toggle the light). After the buzzer stops, the next press toggles the
-  light. The ultrasonic HC-SR04 sensor is kept disabled for now (a future sensor
-  will be used); the dashboard/Admin sensor toggle remains available.
-- **Blue LED (filling):** now watches the **litre** value for an immediate
-  signal. It turns on when litres increase 2-3 times over a couple of seconds,
-  ignores a single drastic one-time jump, and turns off after litres stop
-  increasing for 5 s.
-- **Automatic motor control (RF):** at/below **Auto ON %** (default 25 %) ESP32
-  presses START. If the pump has no power it retries every **5 min** until the
-  litre value rises. At **Auto OFF %** (default 80 %) it presses STOP **3 times,
-  0.3 s apart** — but **only** when ESP32 started that cycle (never for a manual
-  start). Manual start/stop still works as before.
-- **Admin page** simplified and expanded: Auto ON/OFF enable + levels + retry,
-  buzzer alert/re-arm/ring time (defaults 95 % / 30 s). Changes auto-save.
+- **Mirror light button (GPIO 4):** single press toggles the Mirror Light ON/OFF.
+  While the buzzer is beeping the button **only stops the buzzer** (it does not
+  toggle the light). After the buzzer stops, the next press toggles the light.
+  The ultrasonic HC-SR04 sensor is kept disabled for now (a future sensor will be
+  used); the dashboard/Admin sensor toggle remains available.
+- **Blue LED (filling):** watches the **litre** value for an immediate signal.
+  Turns on when litres increase 2-3 times over a couple of seconds, ignores a
+  single drastic one-time jump, and turns off after litres stop increasing for 5 s.
+- **Auto motor OFF (optional, OFF by default):** motor is started manually. When
+  Auto OFF is enabled in Admin, ESP32 presses STOP **3 times, 0.3 s apart** when
+  the level reaches the configured Auto OFF % (default **90 %**). The level is
+  changeable in Admin. No auto-ON logic.
+- **Admin page** simplified: Auto OFF enable + level, buzzer alert/re-arm/ring
+  time (defaults 95 % / 30 s). Changes auto-save.
 - ESP32_A and wiring unchanged.
 
 ### Earlier: blue LED also detects very slow sustained rises (ESP32_B only)
