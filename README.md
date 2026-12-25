@@ -481,26 +481,16 @@ are driven locally on ESP32_B:
 | Level stable / not filling | Both LEDs OFF | `STABLE` |
 | ESP-NOW link lost | Blue LED OFF | `NO A LINK` |
 
-**Blue LED — filling detection.** Water fills very slowly, so the firmware
-watches the percentage over a rolling window instead of the probes:
+**Blue LED — filling detection.** The firmware watches the **litre** value
+(not %) for an immediate fill signal:
 
-- The reading is evaluated once per second, keeping a **10 s sliding window** of
-  levels.
-- The LED lights as soon as the current level is **≥ 2 % above the lowest level
-  in that window**, as long as that low point is at least **5 s old**. That age
-  check stops a bounce, or a ±1 % jitter around a steady level, looking like
-  filling.
-- **Very slow filling is also detected.** A sustained upward trend counts too:
-  a few consecutive small rises (with no fall in between) totalling **≥ 0.1 %**
-  lights the LED. A fall cancels the trend, so ±1 % jitter around a steady level
-  never looks like filling. This covers fills that never reach 2 % in 10 s.
-- A single jump of **≥ 5 %** in one reading is still treated as a spike and
-  ignored (water does not fill that fast).
+- The reading is evaluated once per second.
+- The LED turns on when litres **increase 2-3 times over a couple of seconds**
+  (real, consecutive rising samples).
+- A single **drastic one-time jump** (> 40 L in one sample) is treated as a
+  sensor glitch and ignored.
 - Once lit it stays on **continuously** while filling continues. It switches off
-  only after the level has held **within ±1 % for a full 5 s** — so 77 %, 78 %
-  and 79 % all count as the same stable level, and the LED always waits **at
-  least 5 s** before going dark. Any new upward movement or qualifying rise
-  restarts that 5 s wait.
+  only after litres have **not increased for 5 s**.
 
 **Red LED — buzzer sync.** Whenever the buzzer beeps, the red LED blinks on the
 same 5×/sec pattern.
@@ -866,7 +856,27 @@ sampling interval, not wall-clock time.
 
 ## 14. Changes made in this cleanup
 
-### Latest: blue LED also detects very slow sustained rises (ESP32_B only)
+### Latest: mirror button toggle, litre-based fill LED, auto motor control (ESP32_B only)
+
+- **Mirror light button (GPIO 4):** single press now toggles the Mirror Light
+  ON/OFF. While the buzzer is beeping the button **only stops the buzzer** (it
+  does not toggle the light). After the buzzer stops, the next press toggles the
+  light. The ultrasonic HC-SR04 sensor is kept disabled for now (a future sensor
+  will be used); the dashboard/Admin sensor toggle remains available.
+- **Blue LED (filling):** now watches the **litre** value for an immediate
+  signal. It turns on when litres increase 2-3 times over a couple of seconds,
+  ignores a single drastic one-time jump, and turns off after litres stop
+  increasing for 5 s.
+- **Automatic motor control (RF):** at/below **Auto ON %** (default 25 %) ESP32
+  presses START. If the pump has no power it retries every **5 min** until the
+  litre value rises. At **Auto OFF %** (default 80 %) it presses STOP **3 times,
+  0.3 s apart** — but **only** when ESP32 started that cycle (never for a manual
+  start). Manual start/stop still works as before.
+- **Admin page** simplified and expanded: Auto ON/OFF enable + levels + retry,
+  buzzer alert/re-arm/ring time (defaults 95 % / 30 s). Changes auto-save.
+- ESP32_A and wiring unchanged.
+
+### Earlier: blue LED also detects very slow sustained rises (ESP32_B only)
 
 - **Fix for the BLUE LED not lighting during very slow filling.** The 2 %/10 s
   rule alone was too strict for the real fill rate. Added a **sustained upward

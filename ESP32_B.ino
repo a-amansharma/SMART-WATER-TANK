@@ -171,24 +171,15 @@ static const uint32_t BUZZER_TEST_MS         = 5000;
 static const uint32_t BUZZER_BEEP_PERIOD_MS  = 200;  // 5 beeps per second
 static const uint32_t BUZZER_BEEP_ON_MS      = 80;
 
-// Fill detection (blue LED). Water fills very slowly: the LED lights as soon as
-// the level has risen FILL_RISE_PCT within a 10 s sliding window, and only goes
-// dark after the level has held within +/-FILL_STABLE_BAND_PCT for FILL_STABLE_MS.
-// A single jump >= FILL_MAX_STEP_PCT is a sensor spike and is ignored.
-static const float    FILL_RISE_PCT          = 2.0f;    // rise in the window that marks "filling"
-static const uint32_t FILL_RISE_WINDOW_MS    = 10000;   // look back 10 s for that rise
-static const uint32_t FILL_LOW_MIN_AGE_MS    = 5000;    // the low point must be this old to count as a rise
-static const float    FILL_STABLE_BAND_PCT   = 1.0f;    // +/-1 % still counts as "stable"
-static const uint32_t FILL_STABLE_MS         = 5000;    // always wait this long before switching off
-static const uint32_t FILL_DEADBAND_MS       = 1000;    // evaluate at most once per second
-static const float    FILL_MAX_STEP_PCT      = 5.0f;    // single jump this big = spike
-static const uint8_t  FILL_HISTORY_LEN       = 12;      // 12 x 1 s samples cover the 10 s window
-// Very slow filling may never reach 2 % in 10 s, so also detect a sustained
-// upward trend: small repeated rises with no fall in between. Down steps cancel
-// it, so a +/-1 % jitter around a steady level never looks like filling.
-static const float    FILL_TREND_EPS_PCT     = 0.01f;   // smallest upward step that counts
-static const uint8_t  FILL_TREND_UP_NEEDED   = 2;       // consecutive up steps before trending
-static const float    FILL_TREND_MIN_PCT     = 0.10f;   // total rise needed to confirm the trend
+// Fill detection (blue LED). Uses LITRES (not %) for an immediate, real fill
+// signal. The LED turns on when the litre count increases 2-3 times over a
+// couple of seconds. A single drastic jump is treated as a sensor glitch and
+// ignored. It turns off only after litres stop increasing for 5 s.
+static const uint16_t FILL_LITRE_STEP_MIN    = 1;      // >=1 L increase counts
+static const uint16_t FILL_LITRE_MAX_STEP    = 40;     // bigger 1-sample jump = glitch
+static const uint8_t  FILL_LITRE_UP_NEEDED   = 2;      // 2-3 rising samples over a couple seconds
+static const uint32_t FILL_LITRE_STABLE_MS   = 5000;   // off after no rise for 5 s
+static const uint32_t FILL_LITRE_DEADBAND_MS = 1000;   // evaluate once per second
 
 // Low-water RED LED warning. As the level drops the RED LED blinks faster, and
 // at/below RED_SOLID_PCT it stays on continuously.
@@ -201,7 +192,7 @@ static const uint32_t WARN_BEEP_MS           = 120;    // one short beep when th
 static const uint32_t WARN_BEEP_GAP_MS       = 2000;   // minimum gap so a threshold can't re-beep repeatedly
 
 #define B_SETTINGS_MAGIC 0x42535432UL   // "BST2"
-#define B_SETTINGS_VERSION 9u          // bumped: mirror sensor OFF by default
+#define B_SETTINGS_VERSION 10u         // bumped: auto motor on/off thresholds + buzzer ring time controls
 
 // History storage limits. Samples are CSV lines in LittleFS; old lines are
 // compacted automatically so the log stays bounded.
@@ -396,6 +387,13 @@ struct __attribute__((packed)) AppSettings {
   char     reservedAdminPass[8];  // legacy NVS slot, passcode disabled
   uint16_t reservedAdminSession;
   uint16_t reserved5;
+  // Automatic motor control (RF ON/OFF).
+  uint8_t  autoOnEnabled;
+  uint8_t  autoOffEnabled;
+  uint8_t  reserved6[2];
+  float    autoOnPercent;      // auto-press ON when level <= this
+  float    autoOffPercent;     // auto-press OFF when level >= this (only if ESP32 auto-started)
+  uint32_t autoOnRetryMs;      // retry ON every this many ms until litres rise
 };
 
 static_assert(sizeof(WaterPacket) == 39, "WaterPacket size must match ESP32_A");
@@ -870,25 +868,33 @@ function buildAdmin(){
  if(!adm) return;
  adminBody.innerHTML='';
 
- // --- Mirror light ---
- const mir=mkEl('section','adm-sec');
- mir.appendChild(mkEl('h3',null,'Mirror light (Relay 1)'));
- mir.appendChild(mkEl('p','adm-note','Ultrasonic sensor (HC-SR04). OFF by default: the sensor is fully disabled and the mirror will not auto-detect. Relay 1 then boots ON and the physical 3 s button press locks/unlocks it. Turn the sensor ON to use automatic person detection.'));
- mir.appendChild(toggleRow('Ultrasonic sensor','mirrorEnabled'));
- mir.appendChild(stepperRow('On distance (cm)',{f:'mirrorOnCm',min:5,max:300,step:5}));
- mir.appendChild(stepperRow('Off distance (cm)',{f:'mirrorOffCm',min:5,max:400,step:5}));
- mir.appendChild(stepperRow('Auto-off (min, 0=off)',{f:'mirrorMaxOnMinutes',min:0,max:1440,step:5}));
- adminBody.appendChild(mir);
+ // --- Auto motor control ---
+ const am=mkEl('section','adm-sec');
+ am.appendChild(mkEl('h3',null,'Auto motor control'));
+ am.appendChild(mkEl('p','adm-note','When water drops to Auto ON level, ESP32 presses START. If the pump has no power it retries every few minutes until the water litres start rising. It presses STOP (3 times) only at Auto OFF level when ESP32 itself started this cycle — never for a manual start.'));
+ am.appendChild(toggleRow('Auto ON enabled','autoOnEnabled'));
+ am.appendChild(stepperRow('Auto ON at (%)',{f:'autoOnPercent',min:5,max:95,step:1}));
+ am.appendChild(stepperRow('ON retry (min)',{f:'autoOnRetryMs',min:30000,max:900000,step:1,scale:60000}));
+ am.appendChild(toggleRow('Auto OFF enabled','autoOffEnabled'));
+ am.appendChild(stepperRow('Auto OFF at (%)',{f:'autoOffPercent',min:10,max:100,step:1}));
+ adminBody.appendChild(am);
 
  // --- Buzzer ---
  const buz=mkEl('section','adm-sec');
  buz.appendChild(mkEl('h3',null,'Buzzer'));
- buz.appendChild(mkEl('p','adm-note','Starts when the level reaches the alert %, re-arms once it falls below the re-arm %.'));
+ buz.appendChild(mkEl('p','adm-note','Beeps when the tank reaches the alert level. Press the button once to stop it; it re-arms when the level drops below the re-arm level. Changes save automatically.'));
  buz.appendChild(toggleRow('Enabled','buzzerEnabled'));
  buz.appendChild(stepperRow('Alert level (%)',{f:'buzzerFullPercent',min:50,max:100,step:1}));
  buz.appendChild(stepperRow('Re-arm level (%)',{f:'buzzerRearmPercent',min:0,max:99,step:1}));
- buz.appendChild(stepperRow('Max alert (s)',{f:'buzzerDurationMs',min:1000,max:300000,step:5,scale:1000}));
+ buz.appendChild(stepperRow('Ring time (s)',{f:'buzzerDurationMs',min:1000,max:600000,step:5,scale:1000}));
  adminBody.appendChild(buz);
+
+ // --- Mirror light ---
+ const mir=mkEl('section','adm-sec');
+ mir.appendChild(mkEl('h3',null,'Mirror light'));
+ mir.appendChild(mkEl('p','adm-note','Ultrasonic sensor is off for now (a future sensor will be used). Use the dashboard button or press the physical button once to turn the mirror light ON/OFF. While the buzzer is beeping, the button stops the buzzer first.'));
+ mir.appendChild(toggleRow('Ultrasonic sensor (future)','mirrorEnabled'));
+ adminBody.appendChild(mir);
 }
 
 function openAdmin(){ adminOverlay.classList.add('open'); adminOverlay.setAttribute('aria-hidden','false'); adminBtn.setAttribute('aria-pressed','true'); loadAdmin(); }
@@ -1055,22 +1061,14 @@ float    lastValidPercent = 0.0f;
 float    lastValidDistanceCm = 0.0f;
 uint16_t lastValidLitres = 0;
 // --- Filling detection (blue LED) ---
-// fillingActive is true while the level is rising gradually. It is computed on
-// ESP32_B from the percentage (the A-side level probes are no longer used).
+// fillingActive is true while the tank litres are rising (real filling).
+// Computed on ESP32_B from the reported litres (immediate, no % window).
 bool     fillingActive = false;
-float    fillLastPercent = 0.0f;
+uint16_t fillLastLitres = 0;
+bool     fillHaveRef = false;
 uint32_t fillLastEvalMs = 0;
-// Sliding 10 s window of percentage samples (one per evaluation).
-uint32_t fillHistMs[FILL_HISTORY_LEN];
-float    fillHistPct[FILL_HISTORY_LEN];
-uint8_t  fillHistCount = 0;
-uint8_t  fillHistHead = 0;       // next slot to write
-// Slow sustained-rise (trend) detector.
-uint8_t  fillUpSteps = 0;         // consecutive upward steps, cancelled by a fall
-float    fillTrendRefPct = 0.0f;  // level when the current up-run started
-// Stability window used before switching the LED off.
-float    fillStableRefPercent = 0.0f;  // level the +/-1 % band is measured from
-uint32_t fillStableStartMs = 0;        // when that band was last (re)armed
+uint8_t  fillUpCount = 0;          // consecutive rising litre samples
+uint32_t fillLastRiseMs = 0;       // last time litres increased
 uint32_t lastValidRxMs = 0;
 uint32_t lastAnyRxMs = 0;
 uint32_t lastSeq = 0;
@@ -1165,6 +1163,19 @@ bool     motorStopPressed = false;
 uint32_t motorStartMs = 0;
 uint32_t motorStopMs = 0;
 
+// --- Automatic motor control ---
+bool     autoMotorCycleArmed = false;   // ESP32 started this cycle -> may auto-off
+bool     autoMotorFillingWait = false;  // ON was pressed; waiting for litres to rise
+uint32_t autoMotorLastOnMs = 0;
+uint16_t autoMotorOnRefLitres = 0;
+uint8_t  autoOffPulsesLeft = 0;
+uint32_t autoOffNextPulseMs = 0;
+bool     autoOffPulseHigh = false;
+uint32_t autoOffPulseReleaseMs = 0;
+static const uint32_t AUTO_OFF_PULSE_HOLD_MS = 150;
+static const uint32_t AUTO_OFF_PULSE_GAP_MS  = 150;   // 150ms on + 150ms gap = 300ms period
+static const uint8_t  AUTO_OFF_PULSE_COUNT   = 3;
+
 // --- ESP-NOW receive queue ---
 struct RxItem {
   uint8_t data[64];
@@ -1178,7 +1189,6 @@ int      buttonLastReading = HIGH;
 bool     buttonStableState = HIGH;
 uint32_t buttonLastChangeMs = 0;
 bool     buttonPressActive = false;
-bool     buttonLongHandled = false;
 uint32_t buttonPressStartMs = 0;
 
 // --- OLED/status ---
@@ -1269,6 +1279,14 @@ void defaultSettings(AppSettings &c) {
   c.historyIntervalSec = 300;
   c.historyRetentionDays = 4;
   c.historyEnabled = 1;
+
+  c.autoOnEnabled = 1;
+  c.autoOffEnabled = 1;
+  c.reserved6[0] = 0;
+  c.reserved6[1] = 0;
+  c.autoOnPercent = 25.0f;
+  c.autoOffPercent = 80.0f;
+  c.autoOnRetryMs = 300000UL;   // 5 minutes
 }
 
 void clampSettings(AppSettings &c) {
@@ -1327,7 +1345,7 @@ void clampSettings(AppSettings &c) {
   c.buzzerConfirmReadings = constrain(c.buzzerConfirmReadings, 1, 20);
   c.buzzerFullPercent = constrain(c.buzzerFullPercent, 50.0f, 100.0f);
   c.buzzerRearmPercent = constrain(c.buzzerRearmPercent, 0.0f, c.buzzerFullPercent - 1.0f);
-  c.buzzerDurationMs = constrain(c.buzzerDurationMs, 1000UL, 300000UL);
+  c.buzzerDurationMs = constrain(c.buzzerDurationMs, 1000UL, 600000UL);
   c.buzzerBeepPeriodMs = constrain(c.buzzerBeepPeriodMs, 100, 5000);
   c.buzzerBeepOnMs = constrain(c.buzzerBeepOnMs, 10, c.buzzerBeepPeriodMs);
 
@@ -1341,6 +1359,12 @@ void clampSettings(AppSettings &c) {
   c.historyIntervalSec = constrain(c.historyIntervalSec, HISTORY_MIN_INTERVAL_SEC, HISTORY_MAX_INTERVAL_SEC);
   c.historyRetentionDays = constrain(c.historyRetentionDays, 1, 30);
   c.historyEnabled = c.historyEnabled ? 1 : 0;
+
+  c.autoOnEnabled = c.autoOnEnabled ? 1 : 0;
+  c.autoOffEnabled = c.autoOffEnabled ? 1 : 0;
+  c.autoOnPercent = constrain(c.autoOnPercent, 5.0f, 95.0f);
+  c.autoOffPercent = constrain(c.autoOffPercent, c.autoOnPercent + 1.0f, 100.0f);
+  c.autoOnRetryMs = constrain(c.autoOnRetryMs, 30000UL, 900000UL);   // 30 s .. 15 min
 
   if (c.aRevision == 0) c.aRevision = 1;
   if (c.revision == 0) c.revision = 1;
@@ -2421,6 +2445,92 @@ void pressMotor(bool startChannel) {
   }
 }
 
+void serviceAutoMotor() {
+  uint32_t now = millis();
+
+  // --- Finish/advance an in-progress auto-OFF pulse sequence ---
+  if (autoOffPulseHigh) {
+    if ((uint32_t)(now - (autoOffPulseReleaseMs - AUTO_OFF_PULSE_HOLD_MS)) >= AUTO_OFF_PULSE_HOLD_MS) {
+      writeRfPin(PIN_RF_STOP, false);
+      motorStopPressed = false;
+      autoOffPulseHigh = false;
+      autoOffNextPulseMs = now + AUTO_OFF_PULSE_GAP_MS;
+      DBG("[B] Auto-OFF pulse released (%u remaining)\n", (unsigned)autoOffPulsesLeft);
+    }
+    return;
+  }
+  if (autoOffPulsesLeft > 0) {
+    if ((int32_t)(now - autoOffNextPulseMs) >= 0) {
+      releaseMotorOutput(true);   // never hold START and STOP together
+      writeRfPin(PIN_RF_STOP, true);
+      motorStopPressed = true;
+      motorStopMs = now;
+      autoOffPulseHigh = true;
+      autoOffPulseReleaseMs = now + AUTO_OFF_PULSE_HOLD_MS;
+      autoOffPulsesLeft--;
+      DBG("[B] Auto-OFF pulse start (%u remaining after this)\n", (unsigned)autoOffPulsesLeft);
+    }
+    return;
+  }
+
+  if (!haveValidWater || !computeOnline()) return;
+
+  float pct = lastValidPercent;
+  uint16_t litres = lastValidLitres;
+
+  // --- AUTO-ON: low level -> press START, retry every N minutes until litres rise ---
+  if (settings.autoOnEnabled) {
+    if (!autoMotorCycleArmed && !autoMotorFillingWait && pct <= settings.autoOnPercent) {
+      autoMotorCycleArmed = true;    // only ESP32-triggered cycles may auto-off
+      autoMotorFillingWait = true;
+      autoMotorOnRefLitres = litres;
+      autoMotorLastOnMs = 0;         // force immediate press below
+      DBG("[B] Auto motor: level %.1f%% <= %.1f%% -> start cycle\n", pct, settings.autoOnPercent);
+    }
+
+    if (autoMotorFillingWait) {
+      // Water is actually flowing when litres increase since the last ON press.
+      if (litres > autoMotorOnRefLitres) {
+        autoMotorFillingWait = false;
+        DBG("[B] Auto motor: litres rising (%u > %u) -> pump confirmed running\n",
+            (unsigned)litres, (unsigned)autoMotorOnRefLitres);
+      } else {
+        bool due = (autoMotorLastOnMs == 0) ||
+                   ((uint32_t)(now - autoMotorLastOnMs) >= settings.autoOnRetryMs);
+        if (due) {
+          autoMotorLastOnMs = now;
+          autoMotorOnRefLitres = litres;   // compare against this press
+          releaseMotorOutput(false);
+          pressMotor(true);                // 4 s hold (existing safety release applies)
+          DBG("[B] Auto motor: pressed START (retry %lu min), pct=%.1f%% litres=%u\n",
+              (unsigned long)(settings.autoOnRetryMs / 60000UL), pct, (unsigned)litres);
+        }
+      }
+    }
+  } else {
+    autoMotorFillingWait = false;   // disabled: stop retrying (keep armed state as-is)
+  }
+
+  // --- AUTO-OFF: only when ESP32 started this cycle ---
+  if (settings.autoOffEnabled && autoMotorCycleArmed && !autoMotorFillingWait) {
+    if (pct >= settings.autoOffPercent) {
+      autoMotorCycleArmed = false;
+      autoOffPulsesLeft = AUTO_OFF_PULSE_COUNT;
+      autoOffNextPulseMs = now;    // first pulse immediately
+      autoOffPulseHigh = false;
+      DBG("[B] Auto motor: level %.1f%% >= %.1f%% -> STOP x%u\n",
+          pct, settings.autoOffPercent, (unsigned)AUTO_OFF_PULSE_COUNT);
+    }
+  }
+
+  // If auto-off disabled, disarm once we've reached the off threshold so the
+  // cycle doesn't linger forever.
+  if (!settings.autoOffEnabled && autoMotorCycleArmed && !autoMotorFillingWait &&
+      pct >= settings.autoOffPercent) {
+    autoMotorCycleArmed = false;
+  }
+}
+
 void serviceMotorSafety() {
   if (motorStartPressed &&
       (uint32_t)(millis() - motorStartMs) >= MOTOR_MAX_PRESS_MS) {
@@ -2529,7 +2639,8 @@ void serviceLink() {
 
   if (prevLinkOnline && !linkNow) {
     fillingActive = false;
-    fillHistCount = 0;
+    fillHaveRef = false;
+    fillUpCount = 0;
     // Do not force the pins off here: updateIndicators() still applies any
     // active LED test override from the dashboard.
     logEvent(6, 0);
@@ -2544,136 +2655,79 @@ void serviceLink() {
   updateIndicators(linkNow);
 }
 
-// Add one sample to the rolling 10 s window.
-static void pushFillSample(float pct, uint32_t now) {
-  fillHistMs[fillHistHead] = now;
-  fillHistPct[fillHistHead] = pct;
-  fillHistHead = (uint8_t)((fillHistHead + 1u) % FILL_HISTORY_LEN);
-  if (fillHistCount < FILL_HISTORY_LEN) fillHistCount++;
-}
-
-// Throw away the window and start again from this reading (also used for spikes
-// and after the LED switches off).
-static void resetFillWindow(float pct, uint32_t now) {
-  fillHistCount = 0;
-  fillHistHead = 0;
-  pushFillSample(pct, now);
-  fillUpSteps = 0;
-  fillTrendRefPct = pct;
-  fillStableRefPercent = pct;
-  fillStableStartMs = now;
-}
-
-// Lowest percentage inside the 10 s window, and when it was recorded.
-static bool fillWindowLow(float &lowPct, uint32_t &lowMs, uint32_t now) {
-  bool found = false;
-  for (uint8_t i = 0; i < fillHistCount; i++) {
-    uint8_t idx = (uint8_t)((fillHistHead + FILL_HISTORY_LEN - fillHistCount + i) % FILL_HISTORY_LEN);
-    if ((uint32_t)(now - fillHistMs[idx]) > FILL_RISE_WINDOW_MS) continue;
-    if (!found || fillHistPct[idx] < lowPct) {
-      lowPct = fillHistPct[idx];
-      lowMs  = fillHistMs[idx];
-      found  = true;
-    }
-  }
-  return found;
-}
-
-// Detect slow filling from the percentage and drive the BLUE LED:
+// Detect filling from the litre count and drive the BLUE LED:
 //   - evaluated once per second.
-//   - ON as soon as the level is >= 2 % above the lowest reading of the last
-//     10 s, as long as that low point is at least 5 s old. That age check stops
-//     a bounce or a +/-1 % jitter around a steady level looking like filling.
-//   - a single jump >= 5 % is a sensor spike: the window is discarded.
-//   - OFF only after the level has held within +/-1 % for a full 5 s. Every
-//     qualifying rise re-arms that timer, so the LED never switches off less
-//     than 5 s after filling actually stopped.
+//   - ON when litres increase for 2-3 samples over a couple of seconds.
+//   - A single drastic jump (>40 L in one sample) is a glitch: ignored.
+//   - OFF only after litres have NOT increased for 5 s (stable/finished).
 void serviceFillDetect() {
   if (!haveValidWater || !computeLinkOnline()) {
     fillingActive = false;
-    fillHistCount = 0;
+    fillHaveRef = false;
+    fillUpCount = 0;
     return;
   }
 
   uint32_t now = millis();
-  if ((uint32_t)(now - fillLastEvalMs) < FILL_DEADBAND_MS) return;
+  if ((uint32_t)(now - fillLastEvalMs) < FILL_LITRE_DEADBAND_MS) return;
   fillLastEvalMs = now;
 
-  float p = lastValidPercent;
-  if (fillHistCount == 0) {
-    resetFillWindow(p, now);
-    fillLastPercent = p;
+  uint16_t litres = lastValidLitres;
+  if (!fillHaveRef) {
+    fillHaveRef = true;
+    fillLastLitres = litres;
+    fillUpCount = 0;
+    fillLastRiseMs = now;
     return;
   }
 
-  float prevP = fillLastPercent;
-  float step = p - prevP;
-  fillLastPercent = p;
-  if (step >= FILL_MAX_STEP_PCT) {
-    // One big jump is a spike, not slow filling: start over from this reading.
-    resetFillWindow(p, now);
+  int delta = (int)litres - (int)fillLastLitres;
+  fillLastLitres = litres;
+
+  if (abs(delta) > (int)FILL_LITRE_MAX_STEP) {
+    // One drastic jump is a sensor glitch: ignore it, don't count as filling.
+    fillUpCount = 0;
     return;
   }
 
-  // Track a sustained upward trend. A fall cancels the run, a flat reading
-  // keeps it, so slow filling (which may only move a few 0.01 % per second)
-  // still counts while jitter around a steady level does not.
-  if (step >= FILL_TREND_EPS_PCT) {
-    if (fillUpSteps == 0) fillTrendRefPct = prevP;
-    if (fillUpSteps < 255) fillUpSteps++;
-  } else if (step <= -FILL_TREND_EPS_PCT) {
-    fillUpSteps = 0;
-    fillTrendRefPct = p;
-  }
-  bool trendRising = (fillUpSteps >= FILL_TREND_UP_NEEDED) &&
-                     (p - fillTrendRefPct) >= FILL_TREND_MIN_PCT;
-
-  pushFillSample(p, now);
-
-  float lowPct = p;
-  uint32_t lowMs = now;
-  bool windowRising = fillWindowLow(lowPct, lowMs, now) &&
-                      (p - lowPct) >= FILL_RISE_PCT &&
-                      (uint32_t)(now - lowMs) >= FILL_LOW_MIN_AGE_MS;
-
-  if (windowRising || trendRising) {
-    if (!fillingActive) {
+  if (delta >= (int)FILL_LITRE_STEP_MIN) {
+    if (fillUpCount < 255) fillUpCount++;
+    fillLastRiseMs = now;
+    if (!fillingActive && fillUpCount >= FILL_LITRE_UP_NEEDED) {
       fillingActive = true;
-      DBGLN("[B] Filling detected -> BLUE LED");
+      DBGLN("[B] Filling detected (litres rising) -> BLUE LED");
     }
-    // A qualifying rise cancels any pending switch-off.
-    fillStableRefPercent = p;
-    fillStableStartMs = now;
-    return;
+  } else if (delta <= -(int)FILL_LITRE_STEP_MIN) {
+    // Real drop: reset the rising streak.
+    fillUpCount = 0;
   }
+  // delta == 0 (same litre reading) counts as stable: do not reset upCount,
+  // but also do not refresh fillLastRiseMs.
 
-  if (!fillingActive) return;
-
-  // Still creeping upward (just too slowly to confirm a trend yet): keep the
-  // LED on and re-arm the 5 s stop timer.
-  if (step >= FILL_TREND_EPS_PCT) {
-    fillStableRefPercent = p;
-    fillStableStartMs = now;
-    return;
-  }
-
-  // No longer rising. +/-1 % around the reference still counts as stable
-  // (e.g. a level holding at 78 % may read 77 % or 79 %).
-  if (fabsf(p - fillStableRefPercent) > FILL_STABLE_BAND_PCT) {
-    fillStableRefPercent = p;
-    fillStableStartMs = now;
-    return;
-  }
-  if ((uint32_t)(now - fillStableStartMs) >= FILL_STABLE_MS) {
+  if (fillingActive && (uint32_t)(now - fillLastRiseMs) >= FILL_LITRE_STABLE_MS) {
     fillingActive = false;
-    DBGLN("[B] Filling stopped (level stable for 5 s)");
-    resetFillWindow(p, now);
+    fillUpCount = 0;
+    DBGLN("[B] Filling stopped (litres stable for 5 s)");
   }
 }
 
 /* ==========================================================================
    PHYSICAL BUTTON
    ========================================================================== */
+
+void toggleMirrorLightManual() {
+  // Single-press manual toggle for the mirror light (Relay 1).
+  if (relay1On) {
+    mirrorOverride = false;
+    autoBlocked = true;
+    autoRelay1On = false;
+  } else {
+    mirrorOverride = true;
+    autoBlocked = false;
+  }
+  applyRelay1();
+  DBG("[B] Mirror light manual toggle -> %s\n", relay1On ? "ON" : "OFF");
+}
 
 void serviceBuzzerButton() {
   int reading = digitalRead(PIN_BTN_BUZZER_STOP);
@@ -2689,21 +2743,19 @@ void serviceBuzzerButton() {
 
     if (pressed) {
       buttonPressActive = true;
-      buttonLongHandled = false;
       buttonPressStartMs = millis();
     } else if (buttonPressActive) {
       buttonPressActive = false;
-      if (!buttonLongHandled) manualStopBuzzer();
+      // While the buzzer is beeping/active, the button is a buzzer-stop only.
+      // Otherwise it toggles the mirror light.
+      bool buzzerBusy = buzzerAlerting || buzzerTesting || warnBeepActive;
+      if (buzzerBusy) {
+        manualStopBuzzer();
+      } else {
+        toggleMirrorLightManual();
+      }
     }
   }
-
-  if (buttonPressActive && !buttonLongHandled &&
-      (uint32_t)(millis() - buttonPressStartMs) >= BUTTON_LONG_PRESS_MS) {
-    buttonLongHandled = true;
-    toggleMirrorOverride();
-    if (buzzerAlerting) manualStopBuzzer();
-  }
-
 }
 
 /* ==========================================================================
@@ -3277,8 +3329,16 @@ void handleMotor() {
   }
 
   bool startChannel = (button == "start");
-  if (pressed) pressMotor(startChannel);
-  else         releaseMotorOutput(startChannel);
+  if (pressed) {
+    // Manual dashboard press: this is NOT an ESP32 auto-start cycle.
+    autoMotorCycleArmed = false;
+    autoMotorFillingWait = false;
+    autoOffPulsesLeft = 0;
+    autoOffPulseHigh = false;
+    pressMotor(startChannel);
+  } else {
+    releaseMotorOutput(startChannel);
+  }
 
   sendJsonState();
 }
@@ -3346,6 +3406,12 @@ String buildAdminJson() {
   j += ",\"historyIntervalSec\":"; j += String((unsigned)settings.historyIntervalSec);
   j += ",\"historyRetentionDays\":"; j += String((unsigned)settings.historyRetentionDays);
   j += ",\"historyEnabled\":"; j += settings.historyEnabled ? "true" : "false";
+
+  j += ",\"autoOnEnabled\":"; j += settings.autoOnEnabled ? "true" : "false";
+  j += ",\"autoOffEnabled\":"; j += settings.autoOffEnabled ? "true" : "false";
+  j += ",\"autoOnPercent\":"; j += String(settings.autoOnPercent, 1);
+  j += ",\"autoOffPercent\":"; j += String(settings.autoOffPercent, 1);
+  j += ",\"autoOnRetryMs\":"; j += String((unsigned long)settings.autoOnRetryMs);
   j += "}";
 
   j += ",\"info\":{";
@@ -3446,7 +3512,7 @@ void handleAdminSettings() {
   if (jsonIntField(body, "buzzerConfirmReadings", n)) settings.buzzerConfirmReadings = (uint8_t)constrain(n, 1L, 20L);
   if (jsonFloatField(body, "buzzerFullPercent", f)) settings.buzzerFullPercent = f;
   if (jsonFloatField(body, "buzzerRearmPercent", f)) settings.buzzerRearmPercent = f;
-  if (jsonIntField(body, "buzzerDurationMs", n)) settings.buzzerDurationMs = (uint32_t)constrain(n, 1000L, 300000L);
+  if (jsonIntField(body, "buzzerDurationMs", n)) settings.buzzerDurationMs = (uint32_t)constrain(n, 1000L, 600000L);
   if (jsonIntField(body, "buzzerBeepPeriodMs", n)) settings.buzzerBeepPeriodMs = (uint16_t)constrain(n, 100L, 5000L);
   if (jsonIntField(body, "buzzerBeepOnMs", n)) settings.buzzerBeepOnMs = (uint16_t)constrain(n, 10L, 5000L);
 
@@ -3460,6 +3526,12 @@ void handleAdminSettings() {
   if (jsonIntField(body, "historyIntervalSec", n)) settings.historyIntervalSec = (uint16_t)constrain(n, (long)HISTORY_MIN_INTERVAL_SEC, (long)HISTORY_MAX_INTERVAL_SEC);
   if (jsonIntField(body, "historyRetentionDays", n)) settings.historyRetentionDays = (uint8_t)constrain(n, 1L, 30L);
   if (jsonBoolField(body, "historyEnabled", b)) settings.historyEnabled = b ? 1 : 0;
+
+  if (jsonBoolField(body, "autoOnEnabled", b)) settings.autoOnEnabled = b ? 1 : 0;
+  if (jsonBoolField(body, "autoOffEnabled", b)) settings.autoOffEnabled = b ? 1 : 0;
+  if (jsonFloatField(body, "autoOnPercent", f)) settings.autoOnPercent = f;
+  if (jsonFloatField(body, "autoOffPercent", f)) settings.autoOffPercent = f;
+  if (jsonIntField(body, "autoOnRetryMs", n)) settings.autoOnRetryMs = (uint32_t)constrain(n, 30000L, 900000L);
 
   clampSettings(settings);
   commitSettings(old);
@@ -4032,6 +4104,7 @@ void loop() {
   serviceFillDetect();
   serviceHcSensor();
   updateAutoRelay1();
+  serviceAutoMotor();
   serviceMotorSafety();
   serviceStatusTx();
   serviceBuzzer();
