@@ -165,7 +165,7 @@ static const uint32_t BUTTON_LONG_PRESS_MS   = 3000;
 
 static const float    FULL_LEVEL_PERCENT     = 95.0f; // buzzer alert threshold
 static const uint8_t  FULL_CONFIRM_READINGS  = 2;
-static const float    REARM_PERCENT          = 94.0f; // buzzer re-arm level
+static const float    REARM_HYSTERESIS_PCT   = 2.0f; // auto re-arm 2% below the active threshold
 static const uint32_t BUZZER_ALERT_MAX_MS    = 20000;  // buzzer auto-stops after 20 s
 static const uint32_t BUZZER_TEST_MS         = 5000;
 static const uint32_t BUZZER_BEEP_PERIOD_MS  = 200;  // 5 beeps per second
@@ -192,7 +192,7 @@ static const uint32_t WARN_BEEP_MS           = 120;    // one short beep when th
 static const uint32_t WARN_BEEP_GAP_MS       = 2000;   // minimum gap so a threshold can't re-beep repeatedly
 
 #define B_SETTINGS_MAGIC 0x42535432UL   // "BST2"
-#define B_SETTINGS_VERSION 12u         // bumped: buzzer re-arm 94% and ring time 20 s defaults
+#define B_SETTINGS_VERSION 13u         // bumped: auto re-arm (-2%) for buzzer and auto-OFF; removed re-arm setting
 
 // History storage limits. Samples are CSV lines in LittleFS; old lines are
 // compacted automatically so the log stays bounded.
@@ -367,7 +367,7 @@ struct __attribute__((packed)) AppSettings {
   uint8_t  buzzerConfirmReadings;
   uint8_t  reserved2;
   float    buzzerFullPercent;
-  float    buzzerRearmPercent;
+  float    reserved2b;          // legacy buzzerRearmPercent (now derived)
   uint32_t buzzerDurationMs;
   uint16_t buzzerBeepPeriodMs;
   uint16_t buzzerBeepOnMs;
@@ -869,7 +869,7 @@ function buildAdmin(){
  // --- Auto OFF (optional) ---
  const am=mkEl('section','adm-sec');
  am.appendChild(mkEl('h3',null,'Auto motor OFF'));
- am.appendChild(mkEl('p','adm-note','Motor is started manually. When this is ON, ESP32 presses STOP automatically when the tank reaches the level below (presses STOP 3 times to be sure). Off by default.'));
+ am.appendChild(mkEl('p','adm-note','Motor is started manually. When this is ON, ESP32 presses STOP 3 times when the level reaches the value below, and re-arms automatically 2% below it. Off by default.'));
  am.appendChild(toggleRow('Auto OFF enabled','autoOffEnabled'));
  am.appendChild(stepperRow('Auto OFF at (%)',{f:'autoOffPercent',min:50,max:100,step:1}));
  adminBody.appendChild(am);
@@ -877,10 +877,9 @@ function buildAdmin(){
  // --- Buzzer ---
  const buz=mkEl('section','adm-sec');
  buz.appendChild(mkEl('h3',null,'Buzzer'));
- buz.appendChild(mkEl('p','adm-note','Defaults: alert 95%, re-arm 94%, ring 20 s. Beeps when the tank reaches the alert level; press the button once to stop it. Changes save automatically.'));
+ buz.appendChild(mkEl('p','adm-note','Defaults: alert 95%, ring 20 s. Re-arms automatically 2% below the alert level. Changes save automatically.'));
  buz.appendChild(toggleRow('Enabled','buzzerEnabled'));
  buz.appendChild(stepperRow('Alert level (%)',{f:'buzzerFullPercent',min:50,max:100,step:1}));
- buz.appendChild(stepperRow('Re-arm level (%)',{f:'buzzerRearmPercent',min:0,max:99,step:1}));
  buz.appendChild(stepperRow('Ring time (s)',{f:'buzzerDurationMs',min:1000,max:600000,step:1,scale:1000}));
  adminBody.appendChild(buz);
 
@@ -1256,7 +1255,6 @@ void defaultSettings(AppSettings &c) {
   c.buzzerIntensity = 100;
   c.buzzerConfirmReadings = FULL_CONFIRM_READINGS;
   c.buzzerFullPercent = FULL_LEVEL_PERCENT;
-  c.buzzerRearmPercent = REARM_PERCENT;
   c.buzzerDurationMs = BUZZER_ALERT_MAX_MS;
   c.buzzerBeepPeriodMs = BUZZER_BEEP_PERIOD_MS;
   c.buzzerBeepOnMs = BUZZER_BEEP_ON_MS;
@@ -1277,6 +1275,7 @@ void defaultSettings(AppSettings &c) {
   c.reserved6[1] = 0;
   c.reserved6[2] = 0;
   c.autoOffPercent = 90.0f;
+  c.reserved2b = 0.0f;
   c.reserved7 = 0;
 }
 
@@ -1292,7 +1291,6 @@ void clampSettings(AppSettings &c) {
   if (!isfinite(c.mirrorOnCm)) c.mirrorOnCm = 100.0f;
   if (!isfinite(c.mirrorOffCm)) c.mirrorOffCm = 105.0f;
   if (!isfinite(c.buzzerFullPercent)) c.buzzerFullPercent = 95.0f;
-  if (!isfinite(c.buzzerRearmPercent)) c.buzzerRearmPercent = 94.0f;
 
   c.fullDistanceCm = constrain(c.fullDistanceCm, 1.0f, 200.0f);
   c.emptyDistanceCm = constrain(c.emptyDistanceCm, 1.0f, 400.0f);
@@ -1335,7 +1333,6 @@ void clampSettings(AppSettings &c) {
   c.buzzerIntensity = constrain(c.buzzerIntensity, 0, 100);
   c.buzzerConfirmReadings = constrain(c.buzzerConfirmReadings, 1, 20);
   c.buzzerFullPercent = constrain(c.buzzerFullPercent, 50.0f, 100.0f);
-  c.buzzerRearmPercent = constrain(c.buzzerRearmPercent, 0.0f, c.buzzerFullPercent - 1.0f);
   c.buzzerDurationMs = constrain(c.buzzerDurationMs, 1000UL, 600000UL);
   c.buzzerBeepPeriodMs = constrain(c.buzzerBeepPeriodMs, 100, 5000);
   c.buzzerBeepOnMs = constrain(c.buzzerBeepOnMs, 10, c.buzzerBeepPeriodMs);
@@ -1890,12 +1887,13 @@ void updateBuzzerFromWater(float p, bool onlineNow) {
     return;
   }
 
-  if (p < settings.buzzerRearmPercent) {
+  float rearmPercent = settings.buzzerFullPercent - REARM_HYSTERESIS_PCT;
+  if (p < rearmPercent) {
     if (buzzerAlerting) {
       buzzerAlerting = false;
       setBuzzerOutput(false);
     }
-    if (!buzzerArmed) DBG("[B] Buzzer re-armed (level < %.1f%%)\n", settings.buzzerRearmPercent);
+    if (!buzzerArmed) DBG("[B] Buzzer re-armed (level < %.1f%%)\n", rearmPercent);
     buzzerArmed = true;
     fullConfirmCount = 0;
     return;
@@ -2466,7 +2464,7 @@ void serviceAutoMotor() {
   float pct = lastValidPercent;
 
   // Re-arm once the level drops a little below the OFF threshold.
-  if (autoOffFired && pct < (settings.autoOffPercent - 2.0f)) {
+  if (autoOffFired && pct < (settings.autoOffPercent - REARM_HYSTERESIS_PCT)) {
     autoOffFired = false;
   }
 
@@ -3340,7 +3338,6 @@ String buildAdminJson() {
   j += ",\"buzzerIntensity\":"; j += String((unsigned)settings.buzzerIntensity);
   j += ",\"buzzerConfirmReadings\":"; j += String((unsigned)settings.buzzerConfirmReadings);
   j += ",\"buzzerFullPercent\":"; j += String(settings.buzzerFullPercent, 1);
-  j += ",\"buzzerRearmPercent\":"; j += String(settings.buzzerRearmPercent, 1);
   j += ",\"buzzerDurationMs\":"; j += String((unsigned long)settings.buzzerDurationMs);
   j += ",\"buzzerBeepPeriodMs\":"; j += String((unsigned)settings.buzzerBeepPeriodMs);
   j += ",\"buzzerBeepOnMs\":"; j += String((unsigned)settings.buzzerBeepOnMs);
@@ -3457,7 +3454,6 @@ void handleAdminSettings() {
   if (jsonIntField(body, "buzzerIntensity", n)) settings.buzzerIntensity = (uint8_t)constrain(n, 0L, 100L);
   if (jsonIntField(body, "buzzerConfirmReadings", n)) settings.buzzerConfirmReadings = (uint8_t)constrain(n, 1L, 20L);
   if (jsonFloatField(body, "buzzerFullPercent", f)) settings.buzzerFullPercent = f;
-  if (jsonFloatField(body, "buzzerRearmPercent", f)) settings.buzzerRearmPercent = f;
   if (jsonIntField(body, "buzzerDurationMs", n)) settings.buzzerDurationMs = (uint32_t)constrain(n, 1000L, 600000L);
   if (jsonIntField(body, "buzzerBeepPeriodMs", n)) settings.buzzerBeepPeriodMs = (uint16_t)constrain(n, 100L, 5000L);
   if (jsonIntField(body, "buzzerBeepOnMs", n)) settings.buzzerBeepOnMs = (uint16_t)constrain(n, 10L, 5000L);
@@ -3999,10 +3995,10 @@ void setup() {
                 ESP32_A_MAC[3], ESP32_A_MAC[4], ESP32_A_MAC[5]);
   Serial.printf("Relay active level: %s\n", RELAY_ACTIVE_HIGH ? "HIGH" : "LOW");
   Serial.printf("Motor max press: %lu ms\n", (unsigned long)MOTOR_MAX_PRESS_MS);
-  Serial.printf("Buzzer: alert %.1f%%, max %lu s, re-arm below %.1f%%, intensity %u%%\n",
+  Serial.printf("Buzzer: alert %.1f%%, max %lu s, auto re-arm below %.1f%%, intensity %u%%\n",
                 settings.buzzerFullPercent,
                 (unsigned long)(settings.buzzerDurationMs / 1000UL),
-                settings.buzzerRearmPercent,
+                settings.buzzerFullPercent - REARM_HYSTERESIS_PCT,
                 (unsigned)settings.buzzerIntensity);
   Serial.printf("Mirror: %s, on < %.1f cm, off > %.1f cm, holdoff %u ms\n",
                 settings.mirrorEnabled ? "enabled" : "disabled",

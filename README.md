@@ -25,8 +25,8 @@ The dashboard HTML is embedded inside `ESP32_B.ino`. There is no separate
 
 > **Cleanup note:** this README replaces the old separate wiring/OTA documents.
 > It also corrects several stale values: the current firmware uses 18 cm full /
-> 85 cm empty calibration, a 15 s link timeout, 95 % buzzer-on / 94 % re-arm
-> (20 s auto-stop), and a 700 ms dashboard poll. See [Changes made](#14-changes-made-in-this-cleanup).
+> 85 cm empty calibration, a 15 s link timeout, 95 % buzzer-on (auto re-arm at
+> 93 %, 20 s auto-stop), and a 700 ms dashboard poll. See [Changes made](#14-changes-made-in-this-cleanup).
 
 ---
 
@@ -447,7 +447,8 @@ with the shared calibration, which catches an old or reversed calibration on A.
 - **Level-based full alert:** starts when the level reaches **95 %** for 2
   consecutive valid readings and beeps 5×/sec for up to **20 seconds**.
 - Short press on the ESP32_B GPIO 4 button stops it; it stays silent until the
-  level falls below **94 %**, then re-arms automatically.
+  level falls **2 % below the alert level** (**93 %** at the default 95 %), then
+  re-arms automatically.
 - While the buzzer is active the GPIO 4 button is buzzer-stop only; otherwise a
   single press toggles the Mirror Light.
 - The dashboard TEST BUZZER button runs the same pattern for **5 seconds**.
@@ -674,7 +675,7 @@ arduino-cli compile --fqbn esp32:esp32:esp32 --warnings all ESP32_B
 | Sketch | Flash | RAM |
 |---|---:|---:|
 | ESP32_A | 978,031 bytes (74 %) | 52,584 bytes (16 %) |
-| ESP32_B | 1,198,906 bytes (91 %) | 57,048 bytes (17 %) |
+| ESP32_B | 1,198,586 bytes (91 %) | 57,048 bytes (17 %) |
 
 Both sketches compile with `--warnings all` without warnings.
 
@@ -701,11 +702,14 @@ ESP32_B serves the embedded dashboard at `http://192.168.4.1/`.
 The panel talks to `/api/admin/settings` (GET to read, POST to change) and
 applies changes live — no reboot. It covers:
 
-- **Mirror light (Relay 1)** — **Ultrasonic sensor** on/off (OFF by default),
-  on-distance, off-distance, and an optional auto-off time in minutes (0 = off).
-  Turning the sensor off fully disables the HC-SR04 and stops auto detection;
-  Relay 1 then boots ON and the 3 s button locks/unlocks it as a manual light.
-- **Buzzer** — enable, alert level %, re-arm level %, and max alert time.
+- **Auto motor OFF** — enable toggle (OFF by default) + Auto OFF level %; the
+  motor is started manually, and when enabled ESP32 presses STOP 3 times 0.3 s
+  apart at that level, re-arming automatically 2 % below it.
+- **Buzzer** — enable, alert level %, and ring time (s); auto re-arms 2 % below
+  the alert level (default 95 % → 93 %), with a 20 s auto-stop.
+- **Mirror light** — single toggle for the future ultrasonic sensor (OFF by
+  default); the Mirror Light itself is toggled with the dashboard button or a
+  single press of the GPIO 4 button.
 
 The OLED layout is **not** in the panel — it is fixed (see
 [OLED screen](#oled-screen-ssd1306-12864)). Mirror and buzzer changes are local to
@@ -857,7 +861,18 @@ sampling interval, not wall-clock time.
 
 ## 14. Changes made in this cleanup
 
-### Latest: buzzer re-arm 94 %, ring time 20 s (ESP32_B only)
+### Latest: derived auto re-arm (-2 %) for buzzer and auto-OFF (ESP32_B only)
+
+- **Removed the separate Buzzer re-arm setting** from Admin to keep setup short.
+  The buzzer now re-arms automatically at **2 % below its alert level**: change
+  the alert level to 88 % and it re-arms below 86 % (default alert 95 % →
+  re-arm 93 %).
+- **Auto-OFF uses the same rule:** when enabled, it presses STOP at the chosen
+  Auto OFF % and re-arms at **2 % below** that level (e.g. 70 % → 68 %).
+- `REARM_HYSTERESIS_PCT = 2.0f` is shared by both; `B_SETTINGS_VERSION` bumped
+  12 → 13. ESP32_A and wiring unchanged.
+
+### Earlier: buzzer re-arm 94 %, ring time 20 s (ESP32_B only)
 
 - **Buzzer defaults updated:** re-arm level **92 % → 94 %** and auto-stop ring
   time **30 s → 20 s** (both still editable in Admin, auto-save; UI note shows
