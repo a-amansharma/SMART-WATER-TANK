@@ -25,8 +25,8 @@ The dashboard HTML is embedded inside `ESP32_B.ino`. There is no separate
 
 > **Cleanup note:** this README replaces the old separate wiring/OTA documents.
 > It also corrects several stale values: the current firmware uses 18 cm full /
-> 85 cm empty calibration, a 15 s link timeout, 95 % buzzer-on / 92 % re-arm,
-> and a 700 ms dashboard poll. See [Changes made](#14-changes-made-in-this-cleanup).
+> 85 cm empty calibration, a 15 s link timeout, 95 % buzzer-on / 94 % re-arm
+> (20 s auto-stop), and a 700 ms dashboard poll. See [Changes made](#14-changes-made-in-this-cleanup).
 
 ---
 
@@ -445,10 +445,11 @@ with the shared calibration, which catches an old or reversed calibration on A.
 ### Buzzer
 
 - **Level-based full alert:** starts when the level reaches **95 %** for 2
-  consecutive valid readings and beeps 5×/sec for up to **30 seconds**.
+  consecutive valid readings and beeps 5×/sec for up to **20 seconds**.
 - Short press on the ESP32_B GPIO 4 button stops it; it stays silent until the
-  level falls below **92 %**, then re-arms automatically.
-- A 3-second long press also stops an active alert while toggling mirror override.
+  level falls below **94 %**, then re-arms automatically.
+- While the buzzer is active the GPIO 4 button is buzzer-stop only; otherwise a
+  single press toggles the Mirror Light.
 - The dashboard TEST BUZZER button runs the same pattern for **5 seconds**.
 - STOP BUZZER ends an alert or test immediately.
 - The alert stops automatically when water data becomes invalid.
@@ -673,7 +674,7 @@ arduino-cli compile --fqbn esp32:esp32:esp32 --warnings all ESP32_B
 | Sketch | Flash | RAM |
 |---|---:|---:|
 | ESP32_A | 978,031 bytes (74 %) | 52,584 bytes (16 %) |
-| ESP32_B | 1,197,926 bytes (91 %) | 57,128 bytes (17 %) |
+| ESP32_B | 1,198,906 bytes (91 %) | 57,048 bytes (17 %) |
 
 Both sketches compile with `--warnings all` without warnings.
 
@@ -828,7 +829,7 @@ sampling interval, not wall-clock time.
 13. Move beyond 105 cm. Mirror Light should turn OFF after about 1 second.
 14. Test the Bulb toggle.
 15. Press TEST BUZZER, then stop it early with STOP BUZZER and with the physical
-    button. Confirm the buzzer also stops on its own after ~30 s if left running.
+    button. Confirm the buzzer also stops on its own after ~20 s if left running.
 16. Test phone START/STOP. Each press should release after 4 seconds.
 
 ### Troubleshooting
@@ -856,7 +857,15 @@ sampling interval, not wall-clock time.
 
 ## 14. Changes made in this cleanup
 
-### Latest: mirror button toggle, litre-based fill LED, optional auto-OFF (ESP32_B only)
+### Latest: buzzer re-arm 94 %, ring time 20 s (ESP32_B only)
+
+- **Buzzer defaults updated:** re-arm level **92 % → 94 %** and auto-stop ring
+  time **30 s → 20 s** (both still editable in Admin, auto-save; UI note shows
+  the new defaults and ring time steps in 1 s increments).
+- `B_SETTINGS_VERSION` bumped 11 → 12 so stored settings reset to the new
+  defaults once. ESP32_A and wiring unchanged.
+
+### Earlier: mirror button toggle, litre-based fill LED, optional auto-OFF (ESP32_B only)
 
 - **Mirror light button (GPIO 4):** single press toggles the Mirror Light ON/OFF.
   While the buzzer is beeping the button **only stops the buzzer** (it does not
